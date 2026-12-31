@@ -17,6 +17,7 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
     private readonly IFocuserMediator mediator;
     private readonly IProfileService profiles;
     private readonly TimeProvider clock;
+    private static readonly Guid BootId = ReadBootId();
     private readonly string root;
     private readonly object gate = new();
     private readonly Channel<(long Epoch, Reading Reading)> queue = Channel.CreateUnbounded<(long, Reading)>(
@@ -28,7 +29,11 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
     private long epoch;
     private Guid profile;
     private string? device;
-    private DateTimeOffset? lastSample;
+    private string telescope = "";
+    private double focalLength;
+    private long? lastSample;
+    private long? anchorTimestamp;
+    private DateTimeOffset anchorTime;
     private DateTimeOffset? started;
 
     [ImportingConstructor]
@@ -41,6 +46,22 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
         this.profiles = profiles;
         this.clock = clock;
         this.root = root;
+    }
+
+    private static Guid ReadBootId() {
+        // Linux monotonic timestamps are comparable across processes on one
+        // boot. Fall back to an identity local to this plugin load.
+        if (OperatingSystem.IsLinux()) {
+            try {
+                if (Guid.TryParse(File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim(), out var id)) {
+                    return id;
+                }
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                // A restricted /proc must not prevent learning.
+            }
+        }
+
+        return Guid.NewGuid();
     }
 
     private static string StorageRoot() {
@@ -72,7 +93,7 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
 
     private object Snapshot() {
         lock (gate) {
-            if (lastSample != null && HasGap(clock.GetUtcNow())) {
+            if (lastSample != null && HasGap(clock.GetTimestamp())) {
                 Reset("waiting");
             }
 
@@ -106,8 +127,33 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
         return double.IsFinite(temperature) && temperature is >= -100 and <= 100;
     }
 
-    private bool HasGap(DateTimeOffset now) {
-        return now < lastSample || now - lastSample > TimeSpan.FromMinutes(5);
+    private TimeSpan SinceLast(long timestamp) =>
+        lastSample is long last ? clock.GetElapsedTime(last, timestamp) : TimeSpan.Zero;
+
+    private bool HasGap(long timestamp) {
+        var elapsed = SinceLast(timestamp);
+        return elapsed < TimeSpan.Zero || elapsed > TimeSpan.FromMinutes(5);
+    }
+
+    private static double FocalLength(IProfile active) {
+        var length = active.TelescopeSettings?.FocalLength ?? 0;
+        return double.IsFinite(length) && length > 0 ? length : 0;
+    }
+
+    private void Enqueue(long timestamp, Reading reading) {
+        // Keep UTC for reports and filenames. GPS/NTP corrections must not age
+        // the telescope or skip the exclusion period on a Pi without an RTC.
+        if (anchorTimestamp == null) {
+            anchorTimestamp = timestamp;
+            anchorTime = reading.Time;
+        }
+
+        lastSample = timestamp;
+        queue.Writer.TryWrite((epoch, reading with {
+            ModelTime = anchorTime + clock.GetElapsedTime(anchorTimestamp.Value, timestamp),
+            Stamp = new BootStamp(BootId, clock.GetElapsedTime(0, timestamp).Ticks),
+            FocalLength = focalLength
+        }));
     }
 
     public void UpdateDeviceInfo(FocuserInfo info) {
@@ -116,7 +162,8 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
                 return;
             }
 
-            var id = profiles.ActiveProfile?.Id;
+            var active = profiles.ActiveProfile;
+            var id = active?.Id;
             if (info?.Connected != true || id == null) {
                 Reset("waiting");
                 return;
@@ -134,18 +181,22 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
             }
 
             var now = clock.GetUtcNow();
-            if (profile != id || device != name || HasGap(now)) {
+            var timestamp = clock.GetTimestamp();
+            var optics = active!.TelescopeSettings?.Name?.Trim() ?? "";
+            var length = FocalLength(active);
+            if (profile != id || device != name || telescope != optics || focalLength != length || HasGap(timestamp)) {
                 Reset("waiting");
                 device = name;
+                telescope = optics;
+                focalLength = length;
                 profile = id.Value;
             }
 
-            if (now - lastSample < TimeSpan.FromSeconds(30)) {
+            if (lastSample != null && SinceLast(timestamp) < TimeSpan.FromSeconds(30)) {
                 return;
             }
 
-            lastSample = now;
-            queue.Writer.TryWrite((epoch, new Reading(profile, name, now, info.Temperature)));
+            Enqueue(timestamp, new Reading(profile, name, now, info.Temperature, Telescope: telescope));
         }
     }
 
@@ -162,8 +213,18 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
             }
 
             var now = clock.GetUtcNow();
-            if (profiles.ActiveProfile?.Id != profile || now < started || HasGap(now)) {
+            var timestamp = clock.GetTimestamp();
+            var active = profiles.ActiveProfile;
+            if (active?.Id != profile || (active.TelescopeSettings?.Name?.Trim() ?? "") != telescope
+                || FocalLength(active) != focalLength || HasGap(timestamp)) {
                 Reset("waiting");
+                return;
+            }
+
+            if (now < started) {
+                // UTC was set back during this run. Its report timestamp is
+                // ambiguous, but the monotonic series is still continuous.
+                started = null;
                 return;
             }
 
@@ -183,10 +244,9 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
                 return;
             }
 
-            lastSample = now;
             var reading = new Reading(
-                profile, device, now, info.Temperature, info.Filter ?? string.Empty, info.Position);
-            queue.Writer.TryWrite((epoch, reading));
+                profile, device, now, info.Temperature, info.Filter ?? string.Empty, info.Position, telescope);
+            Enqueue(timestamp, reading);
         }
     }
 
@@ -197,7 +257,8 @@ public sealed class PredictiveFocusPlugin : PluginBase, IFocuserConsumer {
             LearningStatus next;
             try {
                 if (current != generation || session == null) {
-                    session = new LearningSession(root, reading.Profile, reading.Device, ex => Logger.Error(ex));
+                    session = new LearningSession(
+                        root, reading.Profile, reading.Device, ex => Logger.Error(ex), reading.Telescope, reading.FocalLength);
                     current = generation;
                 }
 

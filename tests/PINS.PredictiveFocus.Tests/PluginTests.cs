@@ -15,7 +15,13 @@ public class PluginTests {
     private sealed class Clock : TimeProvider {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
 
-        public override DateTimeOffset GetUtcNow() => Now;
+        public TimeSpan Correction { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => Now + Correction;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Now.UtcTicks;
     }
 
     [Test]
@@ -76,12 +82,15 @@ public class PluginTests {
             plugin.UpdateDeviceInfo(new FocuserInfo { Connected = true });
             Assert.That(Status().State, Is.EqualTo("noSensor"));
             plugin.UpdateDeviceInfo(info);
+            clock.Correction = TimeSpan.FromHours(2);
             clock.Now = clock.Now.AddSeconds(29);
             plugin.UpdateDeviceInfo(info);
             clock.Now = clock.Now.AddSeconds(1);
             plugin.UpdateDeviceInfo(info);
             Assert.That(() => Status().Samples, Is.EqualTo(2).After(3000, 10));
 
+            clock.Correction = TimeSpan.Zero;
+            Assert.That(Status().TelescopeNameMissing, Is.True);
             var af = new AutoFocusInfo(-1, 500, "L", clock.Now.UtcDateTime);
             plugin.AutoFocusRunStarting();
             plugin.UpdateEndAutoFocusRun(af);
@@ -127,6 +136,67 @@ public class PluginTests {
     }
 
     [Test]
+    public async Task LearnsThroughTheMediatorAndResetsWhenTheTelescopeChanges() {
+        var clock = new Clock();
+        var root = Directory.CreateTempSubdirectory();
+        var profiles = new Mock<IProfileService>();
+        var telescope = "Refractor";
+        double length = 1000;
+        profiles.SetupGet(service => service.ActiveProfile.TelescopeSettings.FocalLength).Returns(() => length);
+        profiles.SetupGet(service => service.ActiveProfile.Id).Returns(Guid.NewGuid());
+        profiles.SetupGet(service => service.ActiveProfile.TelescopeSettings.Name).Returns(() => telescope);
+        var plugin = new PredictiveFocusPlugin(Mock.Of<IFocuserMediator>(), profiles.Object, clock, root.FullName);
+        var device = new FocuserInfo { DeviceId = "A", Connected = true, Temperature = 20 };
+
+        try {
+            await plugin.Initialize();
+            var snapshot = (Func<object>)AppDomain.CurrentDomain.GetData(PredictiveFocusPlugin.StatusKey)!;
+            LearningStatus Status() => (LearningStatus)snapshot();
+
+            plugin.UpdateDeviceInfo(device);
+            device.Temperature = 0;
+            for (var minute = 1; minute <= 125; minute++) {
+                clock.Now = clock.Now.AddMinutes(1);
+                plugin.UpdateDeviceInfo(device);
+                if ((minute - 5) % 15 == 0) {
+                    var position = 5000 + 500 * Math.Exp(-minute / 60d);
+                    plugin.AutoFocusRunStarting();
+                    plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(0, position, "L", clock.Now.UtcDateTime));
+                }
+            }
+
+            Assert.That(() => Status().History?.Length, Is.EqualTo(9).After(3000, 10));
+            Assert.That(Status().CoolingTimeConstantMinutes, Is.EqualTo(60));
+            Assert.That(Status().Coefficient, Is.Null);
+
+            plugin.AutoFocusRunStarting();
+            telescope = "Reflector";
+            plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(0, 2000, "L", clock.Now.UtcDateTime));
+            Assert.That(Status().State, Is.EqualTo("waiting"));
+            plugin.UpdateDeviceInfo(device);
+            Assert.That(() => Status().Samples, Is.EqualTo(1).After(3000, 10));
+            Assert.That(Status().CoolingTimeConstantMinutes, Is.Null);
+            Assert.That(Status().History, Is.Empty);
+
+            telescope = "Refractor";
+            plugin.UpdateDeviceInfo(device);
+            Assert.That(() => Status().CoolingTimeConstantMinutes, Is.EqualTo(60).After(3000, 10));
+            Assert.That(Status().Prediction, Is.Null);
+            Assert.That(Status().History, Has.Length.EqualTo(9));
+            Assert.That(Status().TelescopeNameMissing, Is.False);
+
+            length = 700;
+            plugin.UpdateDeviceInfo(device);
+            Assert.That(() => Status().Samples, Is.EqualTo(1).After(3000, 10));
+            Assert.That(() => Status().History, Is.Empty.After(3000, 10));
+            Assert.That(Status().CoolingTimeConstantMinutes, Is.Null);
+        } finally {
+            await plugin.Teardown();
+            root.Delete(true);
+        }
+    }
+
+    [Test]
     public async Task ScoresOnlyCurrentRunsAndBreaksTheSeriesOnInvalidTemperature() {
         var root = Directory.CreateTempSubdirectory();
         var clock = new Clock();
@@ -150,7 +220,7 @@ public class PluginTests {
             }
 
             Assert.That(() => Status().History?.Length, Is.EqualTo(3).After(3000, 10));
-            Assert.That(Status().History![0].Error, Is.EqualTo(-2));
+            Assert.That(Status().History![0].Error, Is.Null);
 
             plugin.AutoFocusRunStarting();
             plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(double.NaN, 900, "L", clock.Now.UtcDateTime));
@@ -159,6 +229,82 @@ public class PluginTests {
             Assert.That(() => Status().Samples, Is.EqualTo(1).After(3000, 10));
             Assert.That(Status().History, Has.Length.EqualTo(3));
             Assert.That(Status().Prediction, Is.Null);
+        } finally {
+            await plugin.Teardown();
+            root.Delete(true);
+        }
+    }
+
+    [TestCase(0)]
+    [TestCase(18)]
+    public async Task WallClockCorrectionCannotManufactureIndependentWindows(int correctionDays) {
+        var clock = new Clock();
+        var root = Directory.CreateTempSubdirectory();
+        var profiles = new Mock<IProfileService>();
+        profiles.SetupGet(service => service.ActiveProfile.Id).Returns(Guid.NewGuid());
+        var plugin = new PredictiveFocusPlugin(Mock.Of<IFocuserMediator>(), profiles.Object, clock, root.FullName);
+        var device = new FocuserInfo { DeviceId = "A", Connected = true };
+
+        void Series(bool variable) {
+            for (var t = 0; t < (variable ? 115 : 46); t++) {
+                device.Temperature = variable ? TestSeries.Air(t) : 0;
+                plugin.UpdateDeviceInfo(device);
+                if (t % 5 == 0) {
+                    var position = variable ? TestSeries.Position(t, 15, 45, 600, 5000)
+                        : 5000 + 500 * Math.Exp(-t / 15d);
+                    plugin.AutoFocusRunStarting();
+                    plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(
+                        device.Temperature, position, "L", clock.GetUtcNow().UtcDateTime));
+                }
+
+                clock.Now = clock.Now.AddMinutes(1);
+            }
+        }
+
+        try {
+            await plugin.Initialize();
+            Series(false);
+            clock.Correction = TimeSpan.FromDays(correctionDays);
+            plugin.UpdateUserFocused(device);
+            Series(false);
+            clock.Now = clock.Now.AddDays(1);
+            plugin.UpdateUserFocused(device);
+            Series(true);
+            await plugin.Teardown();
+
+            var file = root.GetFiles("model-v3.json", SearchOption.AllDirectories).Single();
+            using var json = JsonDocument.Parse(File.ReadAllText(file.FullName));
+            var windows = json.RootElement.GetProperty("Series");
+            Assert.That(windows.GetArrayLength(), Is.EqualTo(2));
+            Assert.That(windows[1].GetProperty("Filters").EnumerateObject().Any(), Is.False);
+        } finally {
+            await plugin.Teardown();
+            root.Delete(true);
+        }
+    }
+
+    [Test]
+    public async Task BackwardsUtcDuringAutofocusOnlyDiscardsTheAmbiguousRun() {
+        var clock = new Clock();
+        var root = Directory.CreateTempSubdirectory();
+        var profiles = new Mock<IProfileService>();
+        profiles.SetupGet(service => service.ActiveProfile.Id).Returns(Guid.NewGuid());
+        var plugin = new PredictiveFocusPlugin(Mock.Of<IFocuserMediator>(), profiles.Object, clock, root.FullName);
+        try {
+            await plugin.Initialize();
+            var snapshot = (Func<object>)AppDomain.CurrentDomain.GetData(PredictiveFocusPlugin.StatusKey)!;
+            LearningStatus Status() => (LearningStatus)snapshot();
+            plugin.UpdateDeviceInfo(new FocuserInfo { DeviceId = "A", Connected = true, Temperature = 0 });
+            Assert.That(() => Status().Samples, Is.EqualTo(1).After(3000, 10));
+            plugin.AutoFocusRunStarting();
+            clock.Now = clock.Now.AddMinutes(1);
+            clock.Correction = TimeSpan.FromHours(-1);
+            plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(0, 5000, "L", clock.GetUtcNow().UtcDateTime));
+            Assert.That(Status().State, Is.EqualTo("learning"));
+            plugin.AutoFocusRunStarting();
+            plugin.UpdateEndAutoFocusRun(new AutoFocusInfo(0, 5010, "L", clock.GetUtcNow().UtcDateTime));
+            Assert.That(() => Status().Samples, Is.EqualTo(2).After(3000, 10));
+            Assert.That(Status().History!.Single().Position, Is.EqualTo(5010));
         } finally {
             await plugin.Teardown();
             root.Delete(true);
