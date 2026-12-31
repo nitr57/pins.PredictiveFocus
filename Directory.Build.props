@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <!-- Default checkout: pins/NINA.Plugins/pins.PredictiveFocus -->
+    <PinsRoot Condition="'$(PinsRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))</PinsRoot>
+  </PropertyGroup>
+
+  <Target Name="CheckPinsRoot" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(PinsRoot)/NINA.Plugin/NINA.Plugin.csproj')"
+           Text="PI.N.S. sources not found. Set -p:PinsRoot=/absolute/path/to/pins or clone under pins/NINA.Plugins/pins.PredictiveFocus." />
+  </Target>
+</Project>

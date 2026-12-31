@@ -1,0 +1,36 @@
+name: Test Predictive Focus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nitr57/pins
+          ref: develop
+          path: pins
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: pins/global.json
+
+      - name: Build and test against PI.N.S.
+        working-directory: pins
+        run: |
+          dotnet test ../plugin/tests/PINS.PredictiveFocus.Tests -c Release -m:1 \
+            -p:PinsRoot="$PWD" -p:GeneratePackageOnBuild=false
